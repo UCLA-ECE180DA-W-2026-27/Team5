@@ -1,10 +1,10 @@
 #pragma once
 #include <Arduino.h>
 
-// Project PDF interfaces. Units and the original field order are preserved.
+// Team interfaces. Timestamps are milliseconds on the MCU clock.
 struct imu_reading_t {
-  float accel_g[3];
-  float gyro_dps[3];
+  float accel_g[3];  // Chip X, Y, Z in g, including the resting 1 g signal.
+  float gyro_dps[3]; // Chip X, Y, Z in degrees per second.
   uint32_t t_ms;
   bool valid;
 };
@@ -26,19 +26,24 @@ struct init_status_t {
   bool front_tof;
   bool down_tof;
 };
+struct battery_reading_t {
+  float voltage_v;       // Battery-pack voltage, after undoing the divider.
+  uint8_t percentage;   // Voltage-based estimate; use only if percentage_valid.
+  uint32_t t_ms;         // Last successful voltage sample, MCU millis().
+  bool valid;            // Voltage passed configured checks and is fresh.
+  bool percentage_valid; // False until a battery-specific voltage curve is set.
+};
 struct audio_chunk_t {
-  int16_t *samples;
+  int16_t *samples;  // Driver-owned mono PCM. Consume or copy before the next mic_read().
   size_t n_samples;
   uint32_t t_ms;  // First sample, in MCU millis() time.
   bool valid;
-  uint32_t lease; // Added: ownership token; treat as opaque.
 };
 struct camera_frame_t {
-  const uint8_t *data;
-  size_t len;
+  const uint8_t *data; // Driver-owned JPEG, valid until camera_release_frame().
+  size_t len;          // Payload size in bytes.
   uint16_t width;
   uint16_t height;
   uint32_t t_ms;
   bool valid;
-  uint32_t lease; // Added: ownership token; treat as opaque.
 };

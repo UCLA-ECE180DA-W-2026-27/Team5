@@ -1,133 +1,130 @@
 # RobotDogSensing
 
-Sensor and media drivers for the ECE 180D robotic dog project. This package supplies measurements to the local behavior logic and audio/image buffers to the wireless subsystem. Behavior decisions, motor control, networking, speech recognition, and battery monitoring belong to other modules.
-
-## Hardware and dependencies
-
-- MPU6050 accelerometer/gyroscope.
-- Two VL53L0X distance sensors: front-facing and downward-facing.
-- Two INMP441 I2S microphones, configured as left and right channels.
-- OV2640 JPEG camera; the default camera pin map targets AI-Thinker ESP32-CAM.
-- Arduino ESP32 core 3.3.12 (3.x / ESP-IDF 5 APIs).
-- Standard Adafruit VL53L0X library 1.2.5. The IMU uses direct register access; the camera and I2S APIs are included with the ESP32 core.
-
-The sensor and microphone pin defaults target an ESP32-S3 bench setup. They remain unchanged when selecting another compilation target and are **not an ESP32-CAM integration pin map**. Camera defaults target a different board. Final hardware integration requires a board-specific configuration.
+This Arduino sketch provides IMU, distance, battery, microphone, and camera drivers for the ECE 180D robot dog. The behavior module consumes measurements to make motion decisions. The wireless module forwards audio and JPEG data to the single-board computer for processing.
 
 ## Files
 
-| File | Responsibility |
+| Files | Purpose |
 | --- | --- |
-| `SensorTypes.h` | Shared measurement/media types, validity flags, timestamps, and buffer ownership tokens. |
-| `Sensing.h` / `Sensing.cpp` | MPU6050 setup and readings; independent startup, address assignment, and distance readings for two VL53L0X sensors. |
-| `Microphone.h` / `Microphone.cpp` | Continuous stereo I2S acquisition with selectable left, right, or averaged mono PCM output. |
-| `Camera.h` / `Camera.cpp` | Background JPEG acquisition, cached frame access, and framebuffer ownership. |
-| `DriverConfig.h` | Bench pin assignments, media settings, and test-mode selection. |
-| `RobotDogSensing.ino` | Bench-test application that initializes selected drivers and reports measurements over Serial. It is not the robot behavior state machine. |
-| `capture_test.py` | Optional computer-side utility for saving serial PCM transfers as WAV files or receiving JPEG images. |
-| `.gitignore` | Excludes build products, generated captures, and local settings. |
+| `SensorTypes.h` | Team reading types, timestamps, validity flags, and initialization status. |
+| `Sensing.h`, `Sensing.cpp` | IMU and front/down distance acquisition over I2C. |
+| `Battery.h`, `Battery.cpp` | ADC voltage measurement and optional battery charge estimate. |
+| `Microphone.h`, `Microphone.cpp` | Continuous capture from two INMP441 microphones and delivery of mono PCM. |
+| `Camera.h`, `Camera.cpp` | Background JPEG capture and frame access. |
+| `DriverConfig.h` | Board pin assignments, acquisition settings, battery configuration, and test mode. |
+| `RobotDogSensing.ino` | Initializes the selected drivers, prints status, and handles serial capture commands. |
+| `capture_test.py` | Host utility for saving a serial audio transfer as a WAV file or a camera frame as a JPEG. |
 
-All source files are in one Arduino sketch directory, `RobotDogSensing`.
+## Team interfaces
 
-## Data flow and module boundaries
+Include `Sensing.h`, `Microphone.h`, or `Camera.h` for the driver you use. Each includes the shared definitions in `SensorTypes.h`. Include `DriverConfig.h` for the project's pin maps and settings. All timestamps are milliseconds since MCU boot (32-bit). Check `valid` before consuming a reading or buffer.
 
-```text
-MPU6050 + front/down VL53L0X -> Sensing -> local behavior logic
-INMP441 pair               -> Microphone -> wireless audio consumer -> SBC
-OV2640                     -> Camera -> wireless image consumer -> SBC
-```
-
-Sensing reports measurements and their validity. Edge/lift/flip classification and the resulting motion or display responses are not implemented here. Audio is captured continuously; this package does not run wake-word detection. Name and command recognition are intended to run on the SBC.
-
-## Public interfaces
-
-### IMU and distance sensing
+### IMU and front/down ToF
 
 ```cpp
+struct imu_reading_t {
+  float accel_g[3];
+  float gyro_dps[3];
+  uint32_t t_ms;
+  bool valid;
+};
+
+struct tof_reading_t {
+  uint16_t distance_mm;
+  uint32_t t_ms;
+  bool valid;
+};
+
+enum tof_sensor_t { TOF_FRONT, TOF_DOWN };
+
 init_status_t sensing_init(const sensing_pins_t *pins);
-init_status_t sensing_status(void);
 void sensing_update(void);
 imu_reading_t imu_read(void);
 tof_reading_t tof_read(tof_sensor_t sensor);
-void imu_set_gyro_bias(float x_dps, float y_dps, float z_dps);
 ```
 
-- `TOF_FRONT` and `TOF_DOWN` identify the two distance sensors.
-- `accel_g[3]` is acceleration in g; `gyro_dps[3]` is angular velocity in degrees per second. Axes follow the physical MPU6050, not an automatically established robot coordinate frame.
-- `distance_mm` is distance in millimeters. An invalid reading is not evidence of safe clearance.
-- `t_ms` is the measurement-read time in MCU milliseconds. `valid` is false after a failed measurement or when the cached reading becomes stale.
-- Target acquisition rates are 100 Hz for the IMU and 20 Hz per ToF. Freshness limits are 100 ms and 200 ms respectively; actual timing depends on hardware and load.
-- `sensing_status()` reports initialization results, not continuous device-presence status. Runtime consumers use each reading's `valid` flag.
-- Both ToFs are reset through independent XSHUT pins, then assigned addresses 0x30 (front) and 0x31 (down). The MPU6050 is detected at 0x68 or 0x69.
-- Gyroscope bias defaults to zero. The optional bias setter applies externally determined stationary offsets.
+Call `sensing_init(&SENSING_PINS)` once in setup. The input fields are `sda`, `scl`, `front_xshut`, and `down_xshut`. The returned flags `i2c`, `imu`, `front_tof`, and `down_tof` report which parts started. A background task samples the sensors. Calling `sensing_update()` from the loop wakes that task. The getters return the latest cached readings immediately.
+
+| Reading | Meaning |
+| --- | --- |
+| `accel_g[0..2]` | Specific force along chip X, Y, Z in g. A stationary sensor normally measures about 1 g in total. The mounting orientation determines the robot axes. |
+| `gyro_dps[0..2]` | Rotation rate about chip X, Y, Z in degrees per second. The default gyro bias correction is zero. |
+| `tof_read(TOF_FRONT).distance_mm` | Distance from the front VL53L0X to a target in its field of view, in millimeters. |
+| `tof_read(TOF_DOWN).distance_mm` | Distance from the downward VL53L0X to a surface below it, in millimeters. |
+
+The same interface serves MPU6050 and MPU6500 devices. The driver probes I2C addresses `0x68` and `0x69` and selects configuration by the `WHO_AM_I` register. The IMU targets 100 Hz and each ToF targets 20 Hz. IMU readings expire at 100 ms and ToF readings at 200 ms. The behavior module uses valid measurements to decide when an obstacle or edge is present.
 
 ### Microphone
 
 ```cpp
-bool mic_configure(const mic_pins_t *pins);
+struct audio_chunk_t {
+  int16_t *samples;
+  size_t n_samples;
+  uint32_t t_ms;
+  bool valid;
+};
+
 bool mic_init(uint32_t sample_rate_hz);
-bool mic_select_channel(mic_channel_t channel);
 audio_chunk_t mic_read(size_t max_samples);
-void mic_release(audio_chunk_t *chunk);
-uint32_t mic_sample_rate_hz();
-uint32_t mic_dropped_chunks();
 ```
 
-The INMP441 pair shares BCLK, WS, and the serial data input. Opposite L/R levels select the two slots. Both channels are captured internally; `MIC_LEFT`, `MIC_RIGHT`, or `MIC_MIX` selects the mono output. Mixing is an arithmetic average, not sound localization.
+Call `mic_init(16000)` to start continuous capture at the sketch's 16 kHz setting. The two INMP441 microphones fill the left and right I2S slots. Output is signed 16-bit mono PCM from the selected channel, initially the left channel with the supplied pin map.
 
-The output is signed 16-bit mono PCM, 16 kHz by default. Each immediate read returns at most `min(max_samples, 320)` samples. No available data or no free borrow slot produces `valid=false`. Pending buffers are bounded; overflow drops old pending audio and increments the drop counter without overwriting borrowed data.
+Use one task to call `mic_read()`. It returns immediately with up to `max_samples` contiguous buffered samples, or an empty, invalid chunk if none are ready. A chunk may be shorter at a capture gap. The queue holds up to 2560 samples. `n_samples` counts samples and `t_ms` estimates the time of the first sample.
 
-`t_ms` approximates the first sample time using MCU time and sample counts. It is not a precise hardware timestamp for microphone direction-of-arrival calculations.
+The driver owns `samples` and reuses the buffer on the next `mic_read()`. Consume it before that call. For an asynchronous wireless send, copy `n_samples * sizeof(int16_t)` bytes into the sender's own buffer first. No audio release call is required.
 
 ### Camera
 
 ```cpp
-bool camera_configure(const camera_pins_t *pins);
+struct camera_frame_t {
+  const uint8_t *data;
+  size_t len;
+  uint16_t width;
+  uint16_t height;
+  uint32_t t_ms;
+  bool valid;
+};
+
 bool camera_init(uint16_t width, uint16_t height, uint8_t jpeg_quality);
 camera_frame_t camera_get_frame(void);
 void camera_release_frame(camera_frame_t *frame);
-uint32_t camera_captured_frames(void);
-esp_err_t camera_last_error(void);
 ```
 
-Frames contain JPEG bytes, length, dimensions, capture timestamp, validity, and an ownership token. `camera_get_frame()` immediately returns a cached fresh frame or `valid=false`. Frames older than one second are rejected. Capture timestamps come from the first DMA buffer of the frame.
+`camera_init(320, 240, 15)` uses the configured, confirmed camera pin map. JPEG quality ranges from 0 to 63, with lower numbers producing higher quality. `camera_get_frame()` returns immediately. It reports `valid=false` when no fresh frame is available or the previous frame is still held.
 
-The camera uses at most two native framebuffers with PSRAM, or one without PSRAM, and does not copy a third complete frame. Without PSRAM, accepted resolutions are limited to 160x120 and 320x240. JPEG quality ranges from 0 to 63; lower values mean higher quality.
+A valid frame contains `len` JPEG bytes at `data`, its pixel dimensions, and the capture timestamp of the first DMA buffer. One frame can be outstanding. When the last consumer finishes with the bytes, call `camera_release_frame(&frame)` once with the original descriptor. For asynchronous transmission, wait for send completion before releasing, or copy the JPEG into sender-owned storage first.
 
-## Buffer ownership
+## Optional driver features
 
-A valid audio chunk remains unchanged until `mic_release()`; up to four chunks can be outstanding. A valid camera frame remains unchanged until `camera_release_frame()`; one frame can be outstanding.
+The team calls above work directly with the configured hardware. `mic_configure()` and `camera_configure()` can override board pins before initialization. `mic_select_channel()` selects `MIC_LEFT`, `MIC_RIGHT`, or their average (`MIC_MIX`). Other optional helpers expose startup status, gyro bias correction, and capture diagnostics in the respective driver headers.
 
-An asynchronous wireless consumer must finish using the borrowed memory before releasing it, or first copy the payload into its own buffer. Copying a C++ structure does not create another ownership lease. Release functions clear the supplied structure and use the opaque `lease` token to reject duplicate or stale releases.
+### Battery monitor extension
 
-The `lease` fields and `mic_release()` extend the planning document's interfaces to make buffer lifetime explicit. Pointers, ownership tokens, and raw C++ structure layouts are not a network packet format. The wireless module serializes the payload and required metadata explicitly.
+`Battery.h`
 
-## Runtime and shared resources
+```cpp
+bool battery_init(const battery_config_t *config);
+void battery_update(void);
+battery_reading_t battery_read(void);
+```
 
-Initialization is setup-only and may wait for hardware reset or calibration. Background tasks perform acquisition. Measurement getters return cached data without waiting for I2C, DMA, a new frame, or a complete utterance. `sensing_update()` is an optional worker notification; acquisition also runs automatically.
+- `battery_init()` returns whether the configuration was accepted. A negative `adc_pin` disables the monitor. A working configuration specifies a free ADC1 pin, the physical resistor divider ratio, a maximum pack voltage, and a sampling period. The pack voltage at its maximum must produce less than 3.0 V at the ADC input.
+- Call `battery_update()` regularly from the main loop. It averages eight calibrated millivolt readings per sample period. Use `battery_init()`, `battery_update()`, and `battery_read()` from the same task.
+- `battery_reading_t` contains `float voltage_v`, `uint8_t percentage`, `uint32_t t_ms`, `bool valid`, and `bool percentage_valid`. `voltage_v` is the reconstructed pack voltage. Check `valid` before using it. A reading expires after three sample periods.
+- For charge percentage, configure `soc_curve` with 2 to 8 pack-voltage points for the actual battery, in ascending voltage order, spanning 0 to 100 percent. The driver interpolates between points. Use `percentage` only when both validity flags are true. Without a curve, valid voltage can still be consumed and percentage is unknown.
 
-Configuration is startup-only. Repeating sensing initialization with the same pins returns the existing initialization result; changing pins or retrying failed devices requires a restart. The microphone accepts repeated initialization at the same rate, while the camera rejects repeated initialization after startup.
+## Sketch configuration
 
-Resource assignments in the supported core configuration:
+The project uses the Arduino ESP32 core 3.x API and the Adafruit VL53L0X library. The development versions are 3.3.12 and 1.2.5, respectively. The IMU uses direct register access through `Wire`.
 
-- Sensing owns Arduino `Wire` / I2C0. Other users of this bus require coordinated access.
-- Camera SCCB uses I2C1. The driver rejects a core configuration that does not reserve that controller for the camera.
-- Microphone uses I2S1; the original ESP32 camera uses I2S0.
-- Camera reserves LEDC timer 0 / channel 0.
-
-## Bench configuration
-
-| Setting | Default |
+| Setting | Configured value |
 | --- | --- |
-| S3 sensing SDA / SCL | GPIO8 / GPIO9 |
+| Sensor I2C SDA / SCL | GPIO8 / GPIO9 |
 | Front / down XSHUT | GPIO10 / GPIO11 |
-| S3 microphone BCLK / WS / DIN | GPIO4 / GPIO5 / GPIO6 |
-| Serial baud | 921600 |
-| Camera image | 320x240 JPEG, quality 15 |
+| Microphone BCLK / WS / DIN | GPIO4 / GPIO5 / GPIO6 |
+| Camera | AI-Thinker ESP32-CAM pin map. Camera use on an ESP32-S3 requires an explicitly confirmed map for that board. |
+| Battery | Disabled until the ADC pin, divider, and battery voltage limits are configured. |
+| Serial | 921600 baud |
 
-`DRIVER_TEST_MODE` selects sensing (1), microphone (2), camera (3), or all modules (4). These modes describe the bench application, not alternative driver APIs. The current S3 configuration disables camera startup because its default camera map belongs to AI-Thinker ESP32-CAM. The sketch rejects overlapping active signal pins before initialization.
-
-## Validation scope
-
-The actual driver sources passed host-side checks using mocked devices and platform APIs: 640 sensing assertions across ESP32/S3 variants, 111 microphone assertions, and 98 camera assertions. The sketch and public headers also passed eight mocked syntax/API configurations. The capture utility passed eight success/failure cases.
-
-A subsequent Arduino IDE log supplied by the developer shows successful compilation of the selected sketch configuration. Compilation does not establish successful upload, correct wiring, sensor accuracy, DMA behavior, or real-time behavior on the final robot. The camera and complete hardware integration remain unverified on physical hardware.
+`DRIVER_TEST_MODE` selects sensing (1, default), microphone (2), camera (3), combined operation (4), or battery only (5). The pin map in `DriverConfig.h` must match the actual board and enabled peripherals. Mode 5 reports a startup error if the battery configuration is rejected. In mode 4, the other configured peripherals can run with battery monitoring disabled.

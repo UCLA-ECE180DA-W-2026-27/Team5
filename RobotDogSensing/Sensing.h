@@ -2,7 +2,7 @@
 #include "SensorTypes.h"
 
 // Call once from setup(). Startup performs device reset/calibration and can wait.
-// Requires MPU6050 + VL53L0X (not VL53L1X), and Adafruit VL53L0X 1.2.5.
+// Supports MPU6050 and MPU6500 IMUs, and VL53L0X sensors with Adafruit VL53L0X 1.2.5.
 // This module owns Wire after init: coordinate any other I2C users explicitly.
 // Repeating init with the same pins returns the original initialization status;
 // changing pins or retrying failed devices requires restarting the board.

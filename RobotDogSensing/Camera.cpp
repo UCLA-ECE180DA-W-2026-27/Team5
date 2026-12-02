@@ -1,4 +1,5 @@
 #include "Camera.h"
+#include "DriverConfig.h"
 
 #include <driver/gpio.h>
 #include <esp_camera.h>
@@ -11,14 +12,12 @@ constexpr uint32_t kSingleBufferRefreshMs = 100;
 constexpr uint32_t kWorkerStackBytes = 4096;
 
 portMUX_TYPE state_mux = portMUX_INITIALIZER_UNLOCKED;
-camera_pins_t pins = {};
-bool configured = false;
+camera_pins_t pins = CAMERA_PINS;
+bool configured = CAMERA_PIN_MAP_CONFIRMED;
 bool started = false;
 size_t buffer_count = 0;
 camera_fb_t *latest = nullptr;
 camera_fb_t *borrowed = nullptr;
-uint32_t borrowed_lease = 0;
-uint32_t next_lease = 0;
 uint32_t captured_count = 0;
 esp_err_t last_error = ESP_ERR_INVALID_STATE;
 
@@ -163,7 +162,8 @@ bool camera_init(uint16_t width, uint16_t height, uint8_t jpeg_quality) {
   return false;
 #endif
   framesize_t size = FRAMESIZE_QVGA;
-  if (!configured || jpeg_quality > 63 || !frame_size(width, height, &size)) {
+  if (!configured || !pins_valid(pins) || jpeg_quality > 63 ||
+      !frame_size(width, height, &size)) {
     set_error(ESP_ERR_INVALID_ARG);
     return false;
   }
@@ -225,22 +225,18 @@ bool camera_init(uint16_t width, uint16_t height, uint8_t jpeg_quality) {
 camera_frame_t camera_get_frame(void) {
   camera_frame_t out = {};
   camera_fb_t *expired = nullptr;
-  const uint32_t now_ms = millis();
   portENTER_CRITICAL(&state_mux);
   if (!borrowed && latest) {
     const uint32_t captured_ms = frame_time_ms(latest);
-    if (uint32_t(now_ms - captured_ms) > kMaxFrameAgeMs) {
+    if (uint32_t(millis() - captured_ms) > kMaxFrameAgeMs) {
       expired = latest;
       latest = nullptr;
     } else {
       borrowed = latest;
       latest = nullptr;
-      if (++next_lease == 0) ++next_lease;
-      borrowed_lease = next_lease;
       out = {borrowed->buf, borrowed->len,
              static_cast<uint16_t>(borrowed->width),
-             static_cast<uint16_t>(borrowed->height), captured_ms,
-             true, borrowed_lease};
+             static_cast<uint16_t>(borrowed->height), captured_ms, true};
     }
   }
   portEXIT_CRITICAL(&state_mux);
@@ -252,11 +248,11 @@ void camera_release_frame(camera_frame_t *frame) {
   if (!frame) return;
   camera_fb_t *released = nullptr;
   portENTER_CRITICAL(&state_mux);
-  if (borrowed && frame->lease != 0 && frame->lease == borrowed_lease &&
-      frame->data == borrowed->buf) {
+  if (borrowed && frame->valid && frame->data == borrowed->buf &&
+      frame->t_ms == frame_time_ms(borrowed) && frame->len == borrowed->len &&
+      frame->width == borrowed->width && frame->height == borrowed->height) {
     released = borrowed;
     borrowed = nullptr;
-    borrowed_lease = 0;
   }
   portEXIT_CRITICAL(&state_mux);
   if (released) esp_camera_fb_return(released);

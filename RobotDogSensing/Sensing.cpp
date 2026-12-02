@@ -109,9 +109,12 @@ void release_reset(int pin) {
 
 bool init_imu() {
   const uint8_t candidates[2] = {0x68, 0x69};
+  constexpr uint8_t kMpu6050Id = 0x68;
+  constexpr uint8_t kMpu6500Id = 0x70;
+  uint8_t id = 0;
   for (uint8_t address : candidates) {
-    // WHO_AM_I stays 0x68 when AD0 changes the bus address to 0x69.
-    if (check_reg(address, 0x75, 0x68)) {
+    // AD0 selects the I2C address. WHO_AM_I selects the register configuration.
+    if (read_regs(address, 0x75, &id, 1) && (id == kMpu6050Id || id == kMpu6500Id)) {
       imu_address = address;
       break;
     }
@@ -121,6 +124,9 @@ bool init_imu() {
   if (!write_reg(imu_address, 0x6B, 0x01) ||
       !write_reg(imu_address, 0x6C, 0x00)) return false;
   delay(30);
+  // The MPU6500 has a separate accelerometer low-pass filter register.
+  if (id == kMpu6500Id &&
+      (!write_reg(imu_address, 0x1D, 0x03) || !check_reg(imu_address, 0x1D, 0x03))) return false;
   // 100 Hz; DLPF 3; +/-500 degrees/s; +/-4 g; no FIFO; DATA_RDY enabled.
   const uint8_t registers[] = {0x1A, 0x19, 0x1B, 0x1C, 0x23, 0x6A, 0x38};
   const uint8_t values[] = {0x03, 0x09, 0x08, 0x08, 0x00, 0x00, 0x01};

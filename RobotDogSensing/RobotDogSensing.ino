@@ -49,6 +49,9 @@ static bool check_test_pins() {
   if (TEST_MIC) {
     if (!add(MIC_PINS.bclk) || !add(MIC_PINS.ws) || !add(MIC_PINS.din)) return false;
   }
+  if (TEST_BATTERY && BATTERY_CONFIG.adc_pin >= 0) {
+    if (!add(BATTERY_CONFIG.adc_pin)) return false;
+  }
   if (TEST_CAMERA) {
     if (!CAMERA_PIN_MAP_CONFIRMED) {
       Serial.println("ERROR: camera defaults are AI-Thinker ESP32-CAM only, not an S3 pin map.");
@@ -91,9 +94,7 @@ static void capture_audio(uint32_t seconds) {
   }
   // Drain buffered older audio before recording a new test clip.
   for (unsigned i = 0; i < 64; ++i) {
-    audio_chunk_t old = mic_read(320);
-    if (!old.valid) break;
-    mic_release(&old);
+    if (!mic_read(320).valid) break;
   }
   const uint32_t total_samples = MIC_SAMPLE_RATE_HZ * seconds;
   uint32_t sent_samples = 0;
@@ -118,7 +119,6 @@ static void capture_audio(uint32_t seconds) {
     sent_samples += written / sizeof(int16_t);
     sent_bytes += written;
     last_data_ms = millis();
-    mic_release(&chunk); // The synchronous serial write has finished using the data.
     if (written != wanted_bytes) break;
   }
   binary_transfer = false;
@@ -152,15 +152,22 @@ void setup() {
     ok = ok && s.i2c;
   }
   if (TEST_MIC) {
-    const bool mic_ok = mic_configure(&MIC_PINS) && mic_init(MIC_SAMPLE_RATE_HZ);
+    const bool mic_ok = mic_init(MIC_SAMPLE_RATE_HZ);
     Serial.printf("INIT MIC=%d\n", mic_ok);
     ok = ok && mic_ok;
   }
   if (TEST_CAMERA) {
-    const bool cam_ok = camera_configure(&CAMERA_PINS) &&
-      camera_init(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_JPEG_QUALITY);
+    const bool cam_ok = camera_init(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_JPEG_QUALITY);
     Serial.printf("INIT CAMERA=%d\n", cam_ok);
     ok = ok && cam_ok;
+  }
+  if (TEST_BATTERY) {
+    const bool battery_ok = battery_init(&BATTERY_CONFIG);
+    Serial.printf("INIT BATTERY=%d\n", battery_ok);
+    if (!battery_ok) {
+      Serial.println("Battery disabled: set ADC1 pin, divider and max voltage in DriverConfig.h.");
+      if (DRIVER_TEST_MODE == 5) ok = false;
+    }
   }
   running = ok;
   Serial.println("Commands: A5 = 5 s PCM; L/R/M = left/right/mix mic; J = JPEG; S = status.");
@@ -185,11 +192,24 @@ static void print_status() {
       (unsigned long)audio_last_ms, (unsigned long)mic_dropped_chunks());
   }
   if (TEST_CAMERA) Serial.printf("CAMERA frames=%lu\n", (unsigned long)camera_captured_frames());
+  if (TEST_BATTERY) {
+    const battery_reading_t battery = battery_read();
+    if (!battery.valid) {
+      Serial.println("BATTERY valid=0 voltage_v=unavailable percentage=unavailable");
+    } else if (!battery.percentage_valid) {
+      Serial.printf("BATTERY valid=1 t=%lu voltage_v=%.3f percentage=unknown\n",
+        (unsigned long)battery.t_ms, battery.voltage_v);
+    } else {
+      Serial.printf("BATTERY valid=1 t=%lu voltage_v=%.3f percentage=%u\n",
+        (unsigned long)battery.t_ms, battery.voltage_v, (unsigned)battery.percentage);
+    }
+  }
 }
 
 void loop() {
   if (!running) { delay(10); return; }
   if (TEST_SENSING) sensing_update();
+  if (TEST_BATTERY) battery_update();
   static char line[16];
   static size_t used = 0;
   while (Serial.available()) {
@@ -219,8 +239,7 @@ void loop() {
   }
   // Drain the audio queue between status lines, like a real streaming consumer.
   if (TEST_MIC) {
-    audio_chunk_t chunk = mic_read(320);
-    if (chunk.valid) { remember_audio(chunk); mic_release(&chunk); }
+    remember_audio(mic_read(320));
   }
   delay(1);
 }

@@ -1,4 +1,5 @@
 #include "Microphone.h"
+#include "DriverConfig.h"
 
 #if !defined(ARDUINO_ARCH_ESP32)
 #error "Microphone requires Arduino-ESP32 3.x (ESP-IDF 5)."
@@ -19,7 +20,7 @@
 namespace {
 constexpr size_t kBlockSamples = 320;
 constexpr size_t kPendingBlocks = 8;
-constexpr size_t kLeaseCount = 4;
+constexpr size_t kQueueCapacity = kPendingBlocks * kBlockSamples;
 constexpr uint32_t kReadTimeoutMs = 100;
 
 struct PendingBlock {
@@ -27,25 +28,19 @@ struct PendingBlock {
   size_t count;
   uint64_t first_us;
 };
-struct BorrowedBlock {
-  int16_t samples[kBlockSamples];
-  uint32_t token;
-};
-
-mic_pins_t s_pins = {-1, -1, -1, false};
-bool s_configured = false;
+mic_pins_t s_pins = MIC_PINS;
 bool s_initialized = false;
 uint32_t s_rate_hz = 0;
-mic_channel_t s_channel = MIC_LEFT;
+mic_channel_t s_channel = MIC_PINS.right_channel ? MIC_RIGHT : MIC_LEFT;
 i2s_chan_handle_t s_rx = nullptr;
 TaskHandle_t s_task = nullptr;
 portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 PendingBlock s_pending[kPendingBlocks] = {};
-BorrowedBlock s_borrowed[kLeaseCount] = {};
+// Only the single consumer writes this snapshot. Capture uses s_pending.
+int16_t s_output[kQueueCapacity];
 size_t s_head = 0;
 size_t s_count = 0;
 size_t s_read_offset = 0;
-uint32_t s_next_token = 0;
 uint32_t s_dropped = 0;
 bool s_dma_gap = false;
 
@@ -55,6 +50,13 @@ bool pins_equal(const mic_pins_t &a, const mic_pins_t &b) {
 }
 
 bool pins_valid(const mic_pins_t &pins) {
+#if CONFIG_IDF_TARGET_ESP32
+  // GPIO6..11 are connected to flash on the classic ESP32-CAM.
+  const int signals[] = {pins.bclk, pins.ws, pins.din};
+  for (int pin : signals) {
+    if (pin >= 6 && pin <= 11) return false;
+  }
+#endif
   return GPIO_IS_VALID_OUTPUT_GPIO(pins.bclk) &&
          GPIO_IS_VALID_OUTPUT_GPIO(pins.ws) && GPIO_IS_VALID_GPIO(pins.din) &&
          pins.bclk != pins.ws && pins.bclk != pins.din &&
@@ -112,7 +114,7 @@ void capture_task(void *) {
 
     // All critical sections contain bounded RAM work (<=1280-byte copy or
     // conversion of <=320 stereo frames).
-    // DMA reads, peripheral calls, and timestamp arithmetic stay outside them.
+    // DMA reads and peripheral calls stay outside them.
     portENTER_CRITICAL(&s_mux);
     if (s_count == kPendingBlocks) {
       s_head = (s_head + 1) % kPendingBlocks;
@@ -144,13 +146,12 @@ bool mic_configure(const mic_pins_t *pins) {
   if (s_initialized) return pins_equal(s_pins, *pins);
   s_pins = *pins;
   s_channel = pins->right_channel ? MIC_RIGHT : MIC_LEFT;
-  s_configured = true;
   return true;
 }
 
 bool mic_init(uint32_t sample_rate_hz) {
   if (s_initialized) return sample_rate_hz == s_rate_hz;
-  if (!s_configured || sample_rate_hz < 8000 || sample_rate_hz > 48000) {
+  if (!pins_valid(s_pins) || sample_rate_hz < 8000 || sample_rate_hz > 48000) {
     return false;
   }
 
@@ -214,58 +215,62 @@ bool mic_select_channel(mic_channel_t channel) {
 audio_chunk_t mic_read(size_t max_samples) {
   audio_chunk_t result = {};
   if (!s_initialized || max_samples == 0) return result;
+  const size_t limit = max_samples < kQueueCapacity ? max_samples : kQueueCapacity;
   portENTER_CRITICAL(&s_mux);
-  size_t index = kLeaseCount;
-  for (size_t i = 0; i < kLeaseCount; ++i) {
-    if (s_borrowed[i].token == 0) {
-      index = i;
+  const mic_channel_t channel = s_channel;
+  const size_t ready_blocks = s_count;
+  portEXIT_CRITICAL(&s_mux);
+  uint64_t first_us = 0;
+  for (size_t b = 0; b < ready_blocks && result.n_samples < limit; ++b) {
+    // Release the lock between blocks so a large read does not stall capture.
+    portENTER_CRITICAL(&s_mux);
+    if (s_count == 0) {
+      portEXIT_CRITICAL(&s_mux);
       break;
     }
-  }
-  if (s_count != 0 && index != kLeaseCount) {
     const PendingBlock &src = s_pending[s_head];
+    const uint64_t start_us = src.first_us + s_read_offset * 1000000ULL / s_rate_hz;
+    if (result.n_samples == 0) {
+      first_us = start_us;
+    } else {
+      // After a DMA gap or queue overrun, keep the next sample for a new
+      // chunk with its own timestamp. Allow rounding to whole microseconds.
+      const uint64_t expected_us = first_us + result.n_samples * 1000000ULL / s_rate_hz;
+      if (start_us > expected_us + 2 || expected_us > start_us + 2) {
+        portEXIT_CRITICAL(&s_mux);
+        break;
+      }
+    }
     const size_t remaining = src.count - s_read_offset;
-    const size_t count = max_samples < remaining ? max_samples : remaining;
-    BorrowedBlock &dest = s_borrowed[index];
+    const size_t space = limit - result.n_samples;
+    const size_t count = space < remaining ? space : remaining;
     for (size_t i = 0; i < count; ++i) {
       const size_t offset = (s_read_offset + i) * 2;
       const int32_t left = src.samples[offset];
       const int32_t right = src.samples[offset + 1];
-      dest.samples[i] = static_cast<int16_t>(
-          s_channel == MIC_LEFT ? left :
-          s_channel == MIC_RIGHT ? right : (left + right) / 2);
+      s_output[result.n_samples + i] = static_cast<int16_t>(
+          channel == MIC_LEFT ? left :
+          channel == MIC_RIGHT ? right : (left + right) / 2);
     }
-    do { ++s_next_token; } while (s_next_token == 0);
-    dest.token = s_next_token;
-    result.samples = dest.samples;
-    result.n_samples = count;
-    result.t_ms = static_cast<uint32_t>(
-        (src.first_us + s_read_offset * 1000000ULL / s_rate_hz) / 1000ULL);
-    result.valid = true;
-    result.lease = dest.token;
+    result.n_samples += count;
     s_read_offset += count;
     if (s_read_offset == src.count) {
       s_head = (s_head + 1) % kPendingBlocks;
       --s_count;
       s_read_offset = 0;
     }
+    portEXIT_CRITICAL(&s_mux);
   }
-  portEXIT_CRITICAL(&s_mux);
+  if (result.n_samples != 0) {
+    result.samples = s_output;
+    result.t_ms = static_cast<uint32_t>(first_us / 1000ULL);
+    result.valid = true;
+  }
   return result;
 }
 
 void mic_release(audio_chunk_t *chunk) {
-  if (chunk == nullptr) return;
-  portENTER_CRITICAL(&s_mux);
-  for (size_t i = 0; i < kLeaseCount; ++i) {
-    if (chunk->lease != 0 && s_borrowed[i].token == chunk->lease &&
-        s_borrowed[i].samples == chunk->samples) {
-      s_borrowed[i].token = 0;
-      break;
-    }
-  }
-  portEXIT_CRITICAL(&s_mux);
-  *chunk = {};
+  if (chunk != nullptr) *chunk = {};
 }
 
 uint32_t mic_sample_rate_hz() { return s_rate_hz; }
